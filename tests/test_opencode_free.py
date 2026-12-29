@@ -400,5 +400,174 @@ class StreamAggregationTests(unittest.TestCase):
         self.assertEqual(result["output_text"], "Hi")
 
 
+class SseReframeTests(unittest.TestCase):
+    def test_multiline_event_emitted_on_blank_line(self):
+        framer = free_tier._SseFramer()
+        self.assertIsNone(framer.feed(b"event: message_start"))
+        self.assertIsNone(framer.feed(b"data: {\"type\":\"message_start\"}"))
+        self.assertEqual(
+            framer.feed(b""),
+            b'event: message_start\ndata: {"type":"message_start"}\n\n',
+        )
+
+    def test_single_data_line_frame(self):
+        framer = free_tier._SseFramer()
+        self.assertEqual(framer.feed(b"data: hello"), None)
+        self.assertEqual(framer.feed(b""), b"data: hello\n\n")
+
+    def test_comments_and_unknown_lines_preserved(self):
+        framer = free_tier._SseFramer()
+        self.assertIsNone(framer.feed(b": keepalive"))
+        self.assertIsNone(framer.feed(b"retry: 1000"))
+        self.assertIsNone(framer.feed(b"data: x"))
+        self.assertEqual(
+            framer.feed(b""),
+            b": keepalive\nretry: 1000\ndata: x\n\n",
+        )
+
+    def test_blank_line_without_buffered_lines_returns_none(self):
+        framer = free_tier._SseFramer()
+        self.assertIsNone(framer.feed(b""))
+
+
+class StreamFirstFrameErrorTests(unittest.TestCase):
+    class _Request:
+        headers = {}
+
+    class _Resp:
+        status_code = 200
+
+        def __init__(self, lines, headers=None):
+            self._lines = [line.encode("utf-8") if isinstance(line, str) else line for line in lines]
+            self.headers = headers or {}
+            self.closed = False
+
+        def iter_lines(self):
+            yield from self._lines
+
+        def close(self):
+            self.closed = True
+
+    class _Session:
+        def __init__(self, resp):
+            self._resp = resp
+
+        def post(self, *args, **kwargs):
+            return self._resp
+
+        def close(self):
+            pass
+
+    def _forward(self, lines, consume=False, headers=None):
+        import asyncio
+
+        from unittest.mock import patch
+
+        resp = self._Resp(lines, headers=headers)
+
+        async def run():
+            result = await free_tier.forward_upstream_request(
+                "chat",
+                "https://example.invalid/chat",
+                {"model": "m", "stream": True},
+                self._Request(),
+                client_wants_stream=True,
+            )
+            if not consume:
+                return result
+            chunks = []
+            async for chunk in result.body_iterator:
+                chunks.append(chunk)
+            return result, b"".join(chunks)
+
+        with patch.object(free_tier, "get_discovered_models", return_value=[]), patch.object(
+            free_tier, "get_default_model", return_value="m"
+        ), patch.object(free_tier, "get_next_outbound_proxy", return_value=None), patch.object(
+            free_tier, "create_upstream_session", return_value=self._Session(resp)
+        ), patch.object(free_tier, "acquire_flow_lease", return_value=True), patch.object(
+            free_tier, "release_flow_lease"
+        ), patch.object(free_tier, "trigger_ip_rotation", return_value=False):
+            return asyncio.run(run())
+
+    def test_first_line_free_usage_limit_returns_429(self):
+        result = self._forward(
+            [sse({"error": {"type": "FreeUsageLimitError", "message": "quota"}})]
+        )
+        self.assertEqual(result.status_code, 429)
+
+    def test_first_line_error_keeps_retry_after_header(self):
+        result = self._forward(
+            [sse({"error": {"type": "RateLimitError", "message": "slow down"}})],
+            headers={"retry-after": "60"},
+        )
+        self.assertEqual(result.status_code, 429)
+        self.assertEqual(result.headers["retry-after"], "60")
+
+    def test_event_error_then_data_returns_429(self):
+        result = self._forward(
+            [
+                "event: error",
+                sse({"error": {"type": "RateLimitError", "message": "slow down"}}),
+            ]
+        )
+        self.assertEqual(result.status_code, 429)
+
+    def test_healthy_stream_passes_both_chunks(self):
+        result, body = self._forward(
+            [
+                sse({"choices": [{"delta": {"content": "Hi"}}]}),
+                sse({"choices": [{"delta": {"content": " there"}}]}),
+            ],
+            consume=True,
+        )
+        self.assertIsInstance(result, free_tier.StreamingResponse)
+        self.assertEqual(result.status_code, 200)
+        self.assertIn(b"Hi", body)
+        self.assertIn(b" there", body)
+
+    def test_raw_json_error_line_returns_429(self):
+        result = self._forward(
+            [json.dumps({"error": {"type": "FreeUsageLimitError", "message": "quota"}})]
+        )
+        self.assertEqual(result.status_code, 429)
+
+
+class AnthropicHeadersTests(unittest.TestCase):
+    class Request:
+        def __init__(self, headers):
+            self.headers = headers
+
+    def build(self, headers):
+        request = self.Request(headers)
+        return free_tier.build_upstream_headers(request, "anthropic_messages")
+
+    def test_public_api_key_and_default_version(self):
+        headers = self.build({"x-api-key": "client-secret"})
+        self.assertEqual(headers["x-api-key"], "public")
+        self.assertEqual(headers["anthropic-version"], "2023-06-01")
+
+    def test_forwards_allowlisted_anthropic_headers(self):
+        headers = self.build(
+            {
+                "Anthropic-Version": "2024-01-01",
+                "anthropic-beta": "prompt-caching-2024-07-31",
+            }
+        )
+        self.assertEqual(headers["anthropic-version"], "2024-01-01")
+        self.assertEqual(headers["anthropic-beta"], "prompt-caching-2024-07-31")
+
+    def test_drops_arbitrary_anthropic_header(self):
+        headers = self.build({"anthropic-foo": "bar"})
+        self.assertNotIn("anthropic-foo", headers)
+
+    def test_rejects_header_values_with_cr_or_lf(self):
+        for bad in ("ok\rInjected: 1", "ok\nInjected: 1"):
+            headers = self.build(
+                {"anthropic-beta": bad, "anthropic-version": bad}
+            )
+            self.assertNotIn("anthropic-beta", headers)
+            self.assertEqual(headers["anthropic-version"], "2023-06-01")
+
+
 if __name__ == "__main__":
     unittest.main()

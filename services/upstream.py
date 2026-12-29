@@ -196,17 +196,18 @@ def build_upstream_headers(raw_request: Request, endpoint: str) -> Dict[str, str
     if client_project and "\n" not in client_project and "\r" not in client_project:
         headers["x-opencode-project"] = client_project
 
-    if endpoint == "messages":
+    if endpoint in ("messages", "anthropic_messages"):
         # Never forward the client's own API key/token to the free-tier
         # upstream; it authenticates as the public free tier like chat does.
         headers["x-api-key"] = "public"
-        headers["anthropic-version"] = raw_request.headers.get(
-            "anthropic-version", "2023-06-01"
-        )
         for key, value in raw_request.headers.items():
             lower = key.lower()
-            if lower.startswith("anthropic-"):
-                headers[lower] = value
+            if lower not in ("anthropic-version", "anthropic-beta"):
+                continue
+            if not isinstance(value, str) or "\r" in value or "\n" in value:
+                continue
+            headers[lower] = value
+        headers.setdefault("anthropic-version", "2023-06-01")
 
     return headers
 
@@ -589,7 +590,8 @@ def _raw_body(response) -> object:
             continue
         try:
             result = method() if reader == "read" else b"".join(method())
-        except Exception:
+        except Exception as exc:
+            log.error("Failed reading raw response body via %s: %s", reader, exc)
             continue
         if result:
             return result
@@ -605,20 +607,24 @@ def response_payload(
     if raw:
         try:
             return json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError) as exc:
+            log.error("Failed parsing raw response body as JSON: %s", exc)
             pass
     try:
         return response.json()
-    except Exception:
+    except Exception as exc:
+        log.error("Failed parsing response.json(): %s", exc)
         pass
     try:
         body = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else (raw or "")
-    except Exception:
+    except Exception as exc:
+        log.error("Failed decoding raw response body: %s", exc)
         body = ""
     if not body:
         try:
             body = response.text
-        except Exception:
+        except Exception as exc:
+            log.error("Failed reading response.text: %s", exc)
             body = ""
     return {"error": {"type": error_type, "message": body or default_message}}
 
@@ -772,9 +778,8 @@ def trigger_ip_rotation() -> bool:
         except Exception as exc:
             log.debug("In-process rotation fallback failed: %s", exc)
 
-    # All rotation methods failed: don't let the cooldown suppress the next attempt.
-    with _rotation_trigger_lock:
-        _last_rotation_trigger_at = 0.0
+    # All rotation methods failed: keep the cooldown timestamp so a burst of
+    # 429s does not stampede the rotator with failing attempts.
     return False
 
 
@@ -1226,6 +1231,31 @@ def _bumped_user_agent() -> str:
     return f"opencode/{OPENCODE_CHANNEL}/{major}.{minor + 1}.0/{OPENCODE_CLIENT_NAME}"
 
 
+class _SseFramer:
+    """Reassemble SSE lines into complete event frames terminated by a blank line.
+
+    Upstream ``iter_lines()`` strips newlines, so forwarding each line on its
+    own with ``\\n\\n`` turns multi-line events (``event:`` + ``data:``) into
+    separate, invalid SSE events. Buffer lines and emit them together.
+    """
+
+    def __init__(self) -> None:
+        self._lines: List[bytes] = []
+
+    def feed(self, line: bytes) -> Optional[bytes]:
+        if not line.strip():
+            return self.flush()
+        self._lines.append(line)
+        return None
+
+    def flush(self) -> Optional[bytes]:
+        if not self._lines:
+            return None
+        frame = b"\n".join(self._lines) + b"\n\n"
+        self._lines = []
+        return frame
+
+
 def _close_upstream(response, session) -> None:
     """Close both the response (stream clone handle) and the session.
 
@@ -1235,11 +1265,13 @@ def _close_upstream(response, session) -> None:
     """
     try:
         response.close()
-    except Exception:
+    except Exception as exc:
+        log.error("Failed closing upstream response: %s", exc)
         pass
     try:
         session.close()
-    except Exception:
+    except Exception as exc:
+        log.error("Failed closing upstream session: %s", exc)
         pass
 
 
@@ -1394,26 +1426,38 @@ async def forward_upstream_request(
         loop = asyncio.get_running_loop()
         line_iter = response.iter_lines()
 
-        def peek_first_line():
+        def peek_lines():
+            """Collect the opening SSE lines so an error frame can be returned
+            as a real HTTP error instead of a 200 stream."""
+            peeked = []
             try:
-                for line in line_iter:
-                    if line:
-                        return line
-                return None
+                for _ in range(4):
+                    line = next(line_iter, None)
+                    if line is None:
+                        break
+                    if not peeked and not line.strip():
+                        continue
+                    peeked.append(line)
+                    if not line.strip():
+                        break
+                    payload = parse_sse_line(line)
+                    if payload and error_to_exception(payload, _retry_after(response)):
+                        break
+                return peeked
             except Exception as e:
                 return e
 
-        first_line = await loop.run_in_executor(_get_stream_executor(), peek_first_line)
-        if isinstance(first_line, Exception):
+        peeked_lines = await loop.run_in_executor(_get_stream_executor(), peek_lines)
+        if isinstance(peeked_lines, Exception):
             release_flow_lease(lease_id)
             _close_upstream(response, session)
-            log.error("Upstream stream error: %s", first_line)
+            log.error("Upstream stream error: %s", peeked_lines)
             return JSONResponse(
                 status_code=502,
                 content={"error": {"message": "Stream error from upstream.", "code": 502}},
             )
 
-        if first_line is None:
+        if not peeked_lines:
             release_flow_lease(lease_id)
             _close_upstream(response, session)
             return JSONResponse(
@@ -1421,33 +1465,27 @@ async def forward_upstream_request(
                 content={"error": {"message": "Empty response from upstream.", "code": 502}},
             )
 
-        if first_line:
-            raw_text = first_line.decode("utf-8", errors="ignore").strip()
-            if raw_text.startswith("{") and ("FreeUsageLimitError" in raw_text or "error" in raw_text):
-                # Only treat as an error if it actually parses as a known
-                # upstream error; otherwise it is a healthy stream whose
-                # first chunk merely contains the word "error".
-                try:
-                    err_json = json.loads(raw_text)
-                except Exception:
-                    err_json = None
-                err_exc = (
-                    error_to_exception(err_json)
-                    if isinstance(err_json, dict) and "error" in err_json
-                    else None
-                )
+        err_exc = None
+        for line in peeked_lines:
+            payload = parse_sse_line(line) if line else None
+            if isinstance(payload, dict):
+                err_exc = error_to_exception(payload, _retry_after(response))
                 if err_exc:
-                    release_flow_lease(lease_id)
-                    _close_upstream(response, session)
-                    return upstream_error_response(err_exc)
-                log.debug("First stream chunk looks like an error but did not classify; passing through.")
+                    break
+        if err_exc:
+            release_flow_lease(lease_id)
+            _close_upstream(response, session)
+            return upstream_error_response(err_exc)
 
         async def stream_with_first():
             prom_active_flows.inc()
             last_lease_renewal = time.time()
             try:
-                if first_line:
-                    yield first_line + b"\n\n"
+                framer = _SseFramer()
+                for line in peeked_lines:
+                    frame = framer.feed(line)
+                    if frame:
+                        yield frame
                 while True:
                     line = await loop.run_in_executor(
                         _get_stream_executor(), lambda: next(line_iter, None)
@@ -1457,12 +1495,14 @@ async def forward_upstream_request(
                     # Renew the lease so slow/backpressured streams are not
                     # rotated mid-flight once the initial TTL expires.
                     if time.time() - last_lease_renewal > 30:
-                        acquire_flow_lease(lease_id, STREAM_TIMEOUT + 60)
+                        await asyncio.to_thread(acquire_flow_lease, lease_id, STREAM_TIMEOUT + 60)
                         last_lease_renewal = time.time()
-                    if line:
-                        yield line + b"\n\n"
-                    else:
-                        yield b"\n"
+                    frame = framer.feed(line)
+                    if frame:
+                        yield frame
+                trailing = framer.flush()
+                if trailing:
+                    yield trailing
             finally:
                 prom_active_flows.dec()
                 release_flow_lease(lease_id)
